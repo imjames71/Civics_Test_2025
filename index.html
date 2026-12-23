@@ -602,7 +602,7 @@
         <header class="header">
             <button class="dark-toggle" id="darkToggle">🌙</button>
             <h1>🇺🇸 U.S. Citizenship Civics</h1>
-            <p>2025년형 · Northbrook, IL · 2026년 기준</p>
+            <p>2025년형 · Northbrook, IL · 2026년 기준 · v2</p>
         </header>
 
         <div class="progress-bar-track">
@@ -829,6 +829,8 @@
         var isAutoPlayMode = false;
         var isPaused = false;
         var autoPlayTimer = null;
+        var autoPlayGen = 0;   // 자동재생 세대 토큰 (정지/일시정지/재개 시 증가 → 이전 루프 무효화)
+        var speechSession = 0; // 음성 세션 토큰 (stopAllSpeech 시 증가 → 이전 콜백 무효화)
 
         var wrongQuestionIds = (function() {
             try {
@@ -897,7 +899,7 @@
 
             try {
                 keepAliveAudio = new Audio();
-                // 10초 무음 데이터 URI (AAC)
+                // 매우 짧은 무음 WAV 데이터 URI (loop 재생)
                 keepAliveAudio.src = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
                 keepAliveAudio.loop = true;
                 keepAliveAudio.volume = 0.01; // 거의 무음
@@ -948,6 +950,7 @@
         }
 
         function stopAllSpeech() {
+            speechSession++;
             if (ttsSequenceTimer) {
                 clearTimeout(ttsSequenceTimer);
                 ttsSequenceTimer = null;
@@ -1104,8 +1107,11 @@
                 return;
             }
 
+            var mySession = speechSession;
             playSingleUtterance(cleanText, function() {
+                if (mySession !== speechSession) return; // 취소된 이전 음성
                 setTimeout(function() {
+                    if (mySession !== speechSession) return;
                     if (callback) callback();
                 }, 200);
             });
@@ -1148,6 +1154,7 @@
             }
 
             isSpeakingAnswer = true;
+            var mySession = speechSession;
             var answerBtnEl = document.getElementById('answerBtn');
 
             function getOrdinal(n) {
@@ -1164,10 +1171,8 @@
             var currentLineIndex = 0;
 
             function playNextLine() {
-                if (!isSpeakingAnswer) {
-                    if (callback) callback();
-                    return;
-                }
+                // 다른 음성이 시작되었거나 중단된 경우 이 세션은 종료
+                if (mySession !== speechSession || !isSpeakingAnswer) return;
 
                 if (currentLineIndex >= cleanLines.length) {
                     stopAllSpeech();
@@ -1182,6 +1187,7 @@
                 }
 
                 playSingleUtterance(textToRead, function() {
+                    if (mySession !== speechSession) return; // 취소된 이전 세션
                     currentLineIndex++;
                     if (currentLineIndex < cleanLines.length) {
                         ttsSequenceTimer = setTimeout(function() {
@@ -1206,22 +1212,27 @@
             var current = displayQuestions[currentIndex];
             if (!current) return;
 
+            var gen = autoPlayGen;
+            function alive() {
+                return isAutoPlayMode && !isPaused && gen === autoPlayGen;
+            }
+
             speakQuestion(current.question, function() {
-                if (!isAutoPlayMode || isPaused) return;
+                if (!alive()) return;
 
                 autoPlayTimer = setTimeout(function() {
-                    if (!isAutoPlayMode || isPaused) return;
+                    if (!alive()) return;
 
-                    setTimeout(function() {
-                        if (!isAutoPlayMode || isPaused) return;
+                    autoPlayTimer = setTimeout(function() {
+                        if (!alive()) return;
 
                         // 자동재생 시에도 정답 카드 표시
                         document.getElementById('answerCard').classList.add('visible');
                         speakAnswerLines(current.answer, function() {
-                            if (!isAutoPlayMode || isPaused) return;
+                            if (!alive()) return;
 
                             autoPlayTimer = setTimeout(function() {
-                                if (!isAutoPlayMode || isPaused) return;
+                                if (!alive()) return;
 
                                 if (currentIndex < displayQuestions.length - 1) {
                                     goNext(true);
@@ -1230,7 +1241,10 @@
                                     renderCurrentQuestion(false);
                                     showToast('처음부터 다시 시작합니다.');
                                 }
-                                setTimeout(startAutoPlay, 800);
+                                autoPlayTimer = setTimeout(function() {
+                                    if (!alive()) return;
+                                    startAutoPlay();
+                                }, 800);
                             }, 2000);
                         });
                     }, 500);
@@ -1239,6 +1253,7 @@
         }
 
         function stopAutoPlay() {
+            autoPlayGen++;
             isAutoPlayMode = false;
             isPaused = false;
             if (autoPlayTimer) {
@@ -1287,6 +1302,7 @@
             if (!isAutoPlayMode) return;
 
             isPaused = !isPaused;
+            autoPlayGen++; // 이전 루프의 대기 중인 타이머/콜백 무효화
 
             if (isPaused) {
                 // 일시정지
@@ -1347,8 +1363,9 @@
 
             for (var i = 0; i < questionsData.length; i++) {
                 var q = questionsData[i];
+                var plainAnswer = q.answer.replace(/<[^>]*>/g, ' ').toLowerCase();
                 if (q.question.toLowerCase().indexOf(keyword) !== -1 ||
-                    q.answer.toLowerCase().indexOf(keyword) !== -1) {
+                    plainAnswer.indexOf(keyword) !== -1) {
                     results.push(q);
                     if (results.length >= 20) break;
                 }
@@ -1384,6 +1401,9 @@
         }
 
         function jumpToQuestion(qid) {
+            if (isAutoPlayMode) {
+                stopAutoPlay();
+            }
             for (var i = 0; i < displayQuestions.length; i++) {
                 if (displayQuestions[i].id === qid) {
                     currentIndex = i;
@@ -1530,7 +1550,17 @@
                 showToast('Q.' + current.id + '번 오답 해제');
 
                 if (showWrongOnly) {
-                    applyFilter(true);
+                    // 저장을 먼저 수행 (이전 버전은 저장 전에 return 되어 해제가 유지되지 않았음)
+                    saveWrongIds();
+                    if (isAutoPlayMode) {
+                        stopAutoPlay();
+                    }
+                    // 목록을 다시 섞지 않고 현재 문항만 제거하여 위치 유지
+                    displayQuestions.splice(currentIndex, 1);
+                    if (currentIndex >= displayQuestions.length) {
+                        currentIndex = Math.max(0, displayQuestions.length - 1);
+                    }
+                    renderCurrentQuestion(false);
                     return;
                 }
             }
@@ -1726,12 +1756,18 @@
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
             if (e.key === 'ArrowRight' || e.key === ' ') {
                 e.preventDefault();
+                if (isAutoPlayMode) {
+                    stopAutoPlay();
+                }
                 goNext();
             } else if (e.key === 'ArrowLeft') {
                 e.preventDefault();
                 goPrev();
             } else if (e.key === 'ArrowDown' || e.key === 'Enter') {
                 e.preventDefault();
+                if (isAutoPlayMode) {
+                    stopAutoPlay();
+                }
                 playAnswerAudio();
             } else if (e.key === 'x' || e.key === 'X') {
                 e.preventDefault();
